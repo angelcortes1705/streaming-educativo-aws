@@ -1,0 +1,292 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Streaming Educativo - Stack 3/3 PLATAFORMA. Bucket de medios, repos ECR,
+  cluster ECS Fargate, ALB (web, API, chat, HLS), NLB (RTMP 1935), logs,
+  SNS de alertas y Cognito. Las tareas Fargate se agregan en la parte 2.
+
+Parameters:
+  Env:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Correo para alarmas (opcional; hay que confirmar la suscripcion).
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Resources:
+  # ---------- S3 de medios: hls/, recordings/, vod/ ----------
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !Sub 'streaming-${Env}-media-${AWS::AccountId}'
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        EventBridgeConfiguration: {EventBridgeEnabled: true}
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [GET, HEAD]
+            AllowedOrigins: ['*']
+            AllowedHeaders: ['*']
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: hls-vivo-temporal
+            Status: Enabled
+            Prefix: hls/
+            ExpirationInDays: 1
+            NoncurrentVersionExpiration: {NoncurrentDays: 1}
+          - Id: vod-a-glacier
+            Status: Enabled
+            Prefix: vod/
+            Transitions: [{StorageClass: GLACIER, TransitionInDays: 90}]
+          - Id: versiones-viejas
+            Status: Enabled
+            NoncurrentVersionExpiration: {NoncurrentDays: 30}
+      Tags:
+        - {Key: Project, Value: streaming-educativo}
+        - {Key: Env, Value: !Ref Env}
+
+  # ---------- ECR ----------
+  RepoWeb:
+    Type: AWS::ECR::Repository
+    Properties: {RepositoryName: !Sub 'streaming-${Env}/web', EmptyOnDelete: true, ImageScanningConfiguration: {ScanOnPush: true}}
+  RepoApi:
+    Type: AWS::ECR::Repository
+    Properties: {RepositoryName: !Sub 'streaming-${Env}/api', EmptyOnDelete: true, ImageScanningConfiguration: {ScanOnPush: true}}
+  RepoChat:
+    Type: AWS::ECR::Repository
+    Properties: {RepositoryName: !Sub 'streaming-${Env}/chat', EmptyOnDelete: true, ImageScanningConfiguration: {ScanOnPush: true}}
+  RepoIngest:
+    Type: AWS::ECR::Repository
+    Properties: {RepositoryName: !Sub 'streaming-${Env}/ingest', EmptyOnDelete: true, ImageScanningConfiguration: {ScanOnPush: true}}
+  RepoSubs:
+    Type: AWS::ECR::Repository
+    Properties: {RepositoryName: !Sub 'streaming-${Env}/subtitles', EmptyOnDelete: true, ImageScanningConfiguration: {ScanOnPush: true}}
+
+  # ---------- ECS ----------
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub 'streaming-${Env}'
+      CapacityProviders: [FARGATE]
+      DefaultCapacityProviderStrategy: [{CapacityProvider: FARGATE, Weight: 1}]
+      Tags:
+        - {Key: Project, Value: streaming-educativo}
+        - {Key: Env, Value: !Ref Env}
+
+  LogsWeb:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/streaming/${Env}/web', RetentionInDays: 30}
+  LogsApi:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/streaming/${Env}/api', RetentionInDays: 30}
+  LogsChat:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/streaming/${Env}/chat', RetentionInDays: 30}
+  LogsIngest:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/streaming/${Env}/ingest', RetentionInDays: 30}
+  LogsSubs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/streaming/${Env}/subtitles', RetentionInDays: 30}
+
+  # ---------- ALB: web, /api, /socket.io, /hls ----------
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub 'streaming-${Env}-alb'
+      Type: application
+      Scheme: internet-facing
+      Subnets:
+        - Fn::ImportValue: !Sub 'streaming-${Env}-PublicSubnetA'
+        - Fn::ImportValue: !Sub 'streaming-${Env}-PublicSubnetB'
+      SecurityGroups:
+        - Fn::ImportValue: !Sub 'streaming-${Env}-AlbSg'
+      LoadBalancerAttributes:
+        - {Key: idle_timeout.timeout_seconds, Value: '3600'}
+  TgWeb:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub 'streaming-${Env}-web'
+      VpcId: {'Fn::ImportValue': !Sub 'streaming-${Env}-VpcId'}
+      Protocol: HTTP
+      Port: 80
+      TargetType: ip
+      HealthCheckPath: /
+      TargetGroupAttributes: [{Key: deregistration_delay.timeout_seconds, Value: '15'}]
+  TgApi:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub 'streaming-${Env}-api'
+      VpcId: {'Fn::ImportValue': !Sub 'streaming-${Env}-VpcId'}
+      Protocol: HTTP
+      Port: 3000
+      TargetType: ip
+      HealthCheckPath: /api/health
+      TargetGroupAttributes: [{Key: deregistration_delay.timeout_seconds, Value: '15'}]
+  TgChat:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub 'streaming-${Env}-chat'
+      VpcId: {'Fn::ImportValue': !Sub 'streaming-${Env}-VpcId'}
+      Protocol: HTTP
+      Port: 3001
+      TargetType: ip
+      HealthCheckPath: /health
+      TargetGroupAttributes:
+        - {Key: stickiness.enabled, Value: 'true'}
+        - {Key: stickiness.type, Value: lb_cookie}
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+  TgHls:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub 'streaming-${Env}-hls'
+      VpcId: {'Fn::ImportValue': !Sub 'streaming-${Env}-VpcId'}
+      Protocol: HTTP
+      Port: 8080
+      TargetType: ip
+      HealthCheckPath: /health
+      TargetGroupAttributes: [{Key: deregistration_delay.timeout_seconds, Value: '15'}]
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: '200'
+            ContentType: text/plain
+            MessageBody: 'Streaming Educativo - base desplegada. Faltan los servicios (parte 2).'
+  RuleApi:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 10
+      Conditions: [{Field: path-pattern, Values: ['/api/*']}]
+      Actions: [{Type: forward, TargetGroupArn: !Ref TgApi}]
+  RuleChat:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 20
+      Conditions: [{Field: path-pattern, Values: ['/socket.io/*']}]
+      Actions: [{Type: forward, TargetGroupArn: !Ref TgChat}]
+  RuleHls:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 30
+      Conditions: [{Field: path-pattern, Values: ['/hls/*']}]
+      Actions: [{Type: forward, TargetGroupArn: !Ref TgHls}]
+
+  # ---------- NLB: RTMP 1935 ----------
+  Nlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub 'streaming-${Env}-nlb'
+      Type: network
+      Scheme: internet-facing
+      Subnets:
+        - Fn::ImportValue: !Sub 'streaming-${Env}-PublicSubnetA'
+        - Fn::ImportValue: !Sub 'streaming-${Env}-PublicSubnetB'
+  TgRtmp:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub 'streaming-${Env}-rtmp'
+      VpcId: {'Fn::ImportValue': !Sub 'streaming-${Env}-VpcId'}
+      Protocol: TCP
+      Port: 1935
+      TargetType: ip
+      HealthCheckProtocol: TCP
+      TargetGroupAttributes: [{Key: deregistration_delay.timeout_seconds, Value: '10'}]
+  RtmpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Nlb
+      Protocol: TCP
+      Port: 1935
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref TgRtmp}]
+
+  # ---------- Alertas ----------
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'streaming-${Env}-alertas'
+  AlertsEmail:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties: {TopicArn: !Ref AlertsTopic, Protocol: email, Endpoint: !Ref AlertEmail}
+  ClassTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'streaming-${Env}-avisos-clase'
+
+  # ---------- Cognito ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub 'streaming-${Env}-users'
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Policies:
+        PasswordPolicy: {MinimumLength: 8, RequireLowercase: true, RequireNumbers: true, RequireUppercase: false, RequireSymbols: false}
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: false}
+      Schema:
+        - {Name: email, AttributeDataType: String, Required: true, Mutable: true}
+        - {Name: name, AttributeDataType: String, Required: false, Mutable: true}
+  WebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: web
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits: {AccessToken: minutes, IdToken: minutes, RefreshToken: days}
+      PreventUserExistenceErrors: ENABLED
+  GroupProfesores:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {UserPoolId: !Ref UserPool, GroupName: profesores, Precedence: 1}
+  GroupAlumnos:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {UserPoolId: !Ref UserPool, GroupName: alumnos, Precedence: 10}
+
+Outputs:
+  AlbDns: {Value: !GetAtt Alb.DNSName, Export: {Name: !Sub 'streaming-${Env}-AlbDns'}}
+  AlbUrl: {Value: !Sub 'http://${Alb.DNSName}'}
+  HttpListenerArn: {Value: !Ref HttpListener, Export: {Name: !Sub 'streaming-${Env}-HttpListener'}}
+  NlbDns: {Value: !GetAtt Nlb.DNSName, Export: {Name: !Sub 'streaming-${Env}-NlbDns'}}
+  RtmpUrl: {Value: !Sub 'rtmp://${Nlb.DNSName}:1935/live'}
+  TgWeb: {Value: !Ref TgWeb, Export: {Name: !Sub 'streaming-${Env}-TgWeb'}}
+  TgApi: {Value: !Ref TgApi, Export: {Name: !Sub 'streaming-${Env}-TgApi'}}
+  TgChat: {Value: !Ref TgChat, Export: {Name: !Sub 'streaming-${Env}-TgChat'}}
+  TgHls: {Value: !Ref TgHls, Export: {Name: !Sub 'streaming-${Env}-TgHls'}}
+  TgRtmp: {Value: !Ref TgRtmp, Export: {Name: !Sub 'streaming-${Env}-TgRtmp'}}
+  ClusterName: {Value: !Ref Cluster, Export: {Name: !Sub 'streaming-${Env}-Cluster'}}
+  MediaBucket: {Value: !Ref MediaBucket, Export: {Name: !Sub 'streaming-${Env}-MediaBucket'}}
+  EcrWeb: {Value: !GetAtt RepoWeb.RepositoryUri}
+  EcrApi: {Value: !GetAtt RepoApi.RepositoryUri}
+  EcrChat: {Value: !GetAtt RepoChat.RepositoryUri}
+  EcrIngest: {Value: !GetAtt RepoIngest.RepositoryUri}
+  EcrSubtitles: {Value: !GetAtt RepoSubs.RepositoryUri}
+  AlertsTopicArn: {Value: !Ref AlertsTopic, Export: {Name: !Sub 'streaming-${Env}-AlertsTopic'}}
+  ClassTopicArn: {Value: !Ref ClassTopic, Export: {Name: !Sub 'streaming-${Env}-ClassTopic'}}
+  UserPoolId: {Value: !Ref UserPool, Export: {Name: !Sub 'streaming-${Env}-UserPoolId'}}
+  UserPoolClientId: {Value: !Ref WebClient, Export: {Name: !Sub 'streaming-${Env}-UserPoolClientId'}}

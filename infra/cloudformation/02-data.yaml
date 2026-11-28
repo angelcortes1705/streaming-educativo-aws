@@ -1,0 +1,158 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Streaming Educativo - Stack 2/3 DATOS. RDS PostgreSQL, ElastiCache Redis 7
+  con TLS y AUTH, DynamoDB para el historial de chat y secretos en Secrets Manager.
+
+Parameters:
+  Env:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+  RdsMultiAz:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: true = standby en otra AZ (funciona en el lab, cuesta el doble).
+  RedisReplica:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: true = primario + replica en otra AZ con failover automatico.
+  DbName:
+    Type: String
+    Default: streaming
+
+Conditions:
+  UseRedisReplica: !Equals [!Ref RedisReplica, 'true']
+  IsMultiAz: !Equals [!Ref RdsMultiAz, 'true']
+
+Resources:
+  # ---------- Secretos ----------
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'streaming/${Env}/rds'
+      Description: Credenciales de RDS PostgreSQL (host y puerto se agregan al crear la BD)
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"streaming_admin"}'
+        GenerateStringKey: password
+        PasswordLength: 24
+        ExcludePunctuation: true
+  RedisSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'streaming/${Env}/redis'
+      Description: Token AUTH de Redis
+      GenerateSecretString:
+        SecretStringTemplate: '{}'
+        GenerateStringKey: token
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  # ---------- RDS PostgreSQL ----------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subredes privadas de datos
+      SubnetIds:
+        - Fn::ImportValue: !Sub 'streaming-${Env}-DataSubnetA'
+        - Fn::ImportValue: !Sub 'streaming-${Env}-DataSubnetB'
+  Db:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub 'streaming-${Env}-db'
+      Engine: postgres
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: '20'
+      StorageType: gp2
+      StorageEncrypted: true
+      DBName: !Ref DbName
+      MasterUsername: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:username}}'
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Sub 'streaming-${Env}-RdsSg'
+      MultiAZ: !If [IsMultiAz, true, false]
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 7
+      PreferredBackupWindow: '08:00-09:00'
+      PreferredMaintenanceWindow: 'sun:09:30-sun:10:30'
+      MonitoringInterval: 0
+      DeletionProtection: false
+      AutoMinorVersionUpgrade: true
+      Tags:
+        - {Key: Project, Value: streaming-educativo}
+        - {Key: Env, Value: !Ref Env}
+  DbSecretAttach:
+    Type: AWS::SecretsManager::SecretTargetAttachment
+    Properties:
+      SecretId: !Ref DbSecret
+      TargetId: !Ref Db
+      TargetType: AWS::RDS::DBInstance
+
+  # ---------- ElastiCache Redis ----------
+  RedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: Subredes privadas de datos
+      SubnetIds:
+        - Fn::ImportValue: !Sub 'streaming-${Env}-DataSubnetA'
+        - Fn::ImportValue: !Sub 'streaming-${Env}-DataSubnetB'
+  RedisParams:
+    Type: AWS::ElastiCache::ParameterGroup
+    Properties:
+      CacheParameterGroupFamily: redis7
+      Description: volatile-lru segun el diseno
+      Properties:
+        maxmemory-policy: volatile-lru
+  Redis:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Properties:
+      ReplicationGroupId: !Sub 'streaming-${Env}-redis'
+      ReplicationGroupDescription: Cache, pub/sub de Socket.IO, historial reciente y contadores
+      Engine: redis
+      EngineVersion: '7.1'
+      CacheNodeType: cache.t3.micro
+      NumCacheClusters: !If [UseRedisReplica, 2, 1]
+      AutomaticFailoverEnabled: !If [UseRedisReplica, true, false]
+      MultiAZEnabled: !If [UseRedisReplica, true, false]
+      CacheSubnetGroupName: !Ref RedisSubnetGroup
+      CacheParameterGroupName: !Ref RedisParams
+      SecurityGroupIds:
+        - Fn::ImportValue: !Sub 'streaming-${Env}-RedisSg'
+      TransitEncryptionEnabled: true
+      AtRestEncryptionEnabled: true
+      AuthToken: !Sub '{{resolve:secretsmanager:${RedisSecret}:SecretString:token}}'
+      Tags:
+        - {Key: Project, Value: streaming-educativo}
+        - {Key: Env, Value: !Ref Env}
+
+  # ---------- DynamoDB ----------
+  ChatTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'streaming-${Env}-chat'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: classId, AttributeType: S}
+        - {AttributeName: ts, AttributeType: N}
+      KeySchema:
+        - {AttributeName: classId, KeyType: HASH}
+        - {AttributeName: ts, KeyType: RANGE}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      SSESpecification: {SSEEnabled: true}
+      Tags:
+        - {Key: Project, Value: streaming-educativo}
+        - {Key: Env, Value: !Ref Env}
+
+Outputs:
+  DbEndpoint: {Value: !GetAtt Db.Endpoint.Address, Export: {Name: !Sub 'streaming-${Env}-DbEndpoint'}}
+  DbPort: {Value: !GetAtt Db.Endpoint.Port}
+  DbName: {Value: !Ref DbName}
+  DbSecretArn: {Value: !Ref DbSecret, Export: {Name: !Sub 'streaming-${Env}-DbSecretArn'}}
+  RedisEndpoint: {Value: !GetAtt Redis.PrimaryEndPoint.Address, Export: {Name: !Sub 'streaming-${Env}-RedisEndpoint'}}
+  RedisPort: {Value: !GetAtt Redis.PrimaryEndPoint.Port}
+  RedisSecretArn: {Value: !Ref RedisSecret, Export: {Name: !Sub 'streaming-${Env}-RedisSecretArn'}}
+  ChatTableName: {Value: !Ref ChatTable, Export: {Name: !Sub 'streaming-${Env}-ChatTable'}}

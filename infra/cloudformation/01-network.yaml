@@ -1,0 +1,229 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Streaming Educativo - Stack 1/3 RED. VPC 10.0.0.0/16 en 2 AZ con subredes
+  publicas, privadas de app y privadas de datos, NAT opcional, endpoints
+  gateway de S3 y DynamoDB, y security groups encadenados.
+
+Parameters:
+  Env:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+  EnableNat:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: NAT Gateway para que las tareas privadas salgan a internet (~0.045 USD/h).
+
+Conditions:
+  UseNat: !Equals [!Ref EnableNat, 'true']
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: !Sub 'streaming-${Env}-vpc'}
+        - {Key: Project, Value: streaming-educativo}
+        - {Key: Env, Value: !Ref Env}
+
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-igw'}]
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+
+  # ---------- Subredes ----------
+  PublicA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-public-a'}]
+  PublicB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-public-b'}]
+  AppA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-app-a'}]
+  AppB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-app-b'}]
+  DataA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.20.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-data-a'}]
+  DataB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.21.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-data-b'}]
+
+  # ---------- Rutas ----------
+  PublicRt:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-rt-public'}]
+  PublicDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref PublicRt, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+  PublicAAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicA, RouteTableId: !Ref PublicRt}
+  PublicBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicB, RouteTableId: !Ref PublicRt}
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    Condition: UseNat
+    Properties:
+      Domain: vpc
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-nat-eip'}]
+  Nat:
+    Type: AWS::EC2::NatGateway
+    Condition: UseNat
+    Properties:
+      SubnetId: !Ref PublicA
+      AllocationId: !GetAtt NatEip.AllocationId
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-nat'}]
+
+  PrivateRt:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-rt-private'}]
+  PrivateDefault:
+    Type: AWS::EC2::Route
+    Condition: UseNat
+    Properties: {RouteTableId: !Ref PrivateRt, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref Nat}
+  AppAAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref AppA, RouteTableId: !Ref PrivateRt}
+  AppBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref AppB, RouteTableId: !Ref PrivateRt}
+
+  DataRt:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-rt-data'}]
+  DataAAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref DataA, RouteTableId: !Ref DataRt}
+  DataBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref DataB, RouteTableId: !Ref DataRt}
+
+  # Endpoints gateway (gratis): S3 y DynamoDB sin pasar por el NAT
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRt, !Ref PublicRt]
+  DynamoEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.dynamodb'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRt]
+
+  # ---------- Security groups en cadena ----------
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB publico HTTP/HTTPS
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-sg-alb'}]
+  AppSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Tareas Fargate de web, API y chat (solo desde el ALB)
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3000, ToPort: 3001, SourceSecurityGroupId: !Ref AlbSg, Description: api 3000 y chat 3001}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref AlbSg, Description: web}
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-sg-app'}]
+  IngestSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Ingesta nginx-rtmp (RTMP desde el NLB, HLS desde el ALB)
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 1935, ToPort: 1935, CidrIp: 0.0.0.0/0, Description: RTMP via NLB (conserva IP del cliente)}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref AlbSg, Description: HLS via ALB}
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-sg-ingest'}]
+  WorkerSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Workers sin entrada (subtitulos)
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-sg-worker'}]
+  RdsSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL solo desde app e ingesta
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref AppSg}
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref IngestSg}
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-sg-rds'}]
+  RedisSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Redis solo desde app
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 6379, ToPort: 6379, SourceSecurityGroupId: !Ref AppSg}
+      Tags: [{Key: Name, Value: !Sub 'streaming-${Env}-sg-redis'}]
+
+Outputs:
+  VpcId: {Value: !Ref Vpc, Export: {Name: !Sub 'streaming-${Env}-VpcId'}}
+  PublicSubnets: {Value: !Join [',', [!Ref PublicA, !Ref PublicB]], Export: {Name: !Sub 'streaming-${Env}-PublicSubnets'}}
+  AppSubnets: {Value: !Join [',', [!Ref AppA, !Ref AppB]], Export: {Name: !Sub 'streaming-${Env}-AppSubnets'}}
+  DataSubnets: {Value: !Join [',', [!Ref DataA, !Ref DataB]], Export: {Name: !Sub 'streaming-${Env}-DataSubnets'}}
+  PublicSubnetA: {Value: !Ref PublicA, Export: {Name: !Sub 'streaming-${Env}-PublicSubnetA'}}
+  PublicSubnetB: {Value: !Ref PublicB, Export: {Name: !Sub 'streaming-${Env}-PublicSubnetB'}}
+  DataSubnetA: {Value: !Ref DataA, Export: {Name: !Sub 'streaming-${Env}-DataSubnetA'}}
+  DataSubnetB: {Value: !Ref DataB, Export: {Name: !Sub 'streaming-${Env}-DataSubnetB'}}
+  AlbSg: {Value: !Ref AlbSg, Export: {Name: !Sub 'streaming-${Env}-AlbSg'}}
+  AppSg: {Value: !Ref AppSg, Export: {Name: !Sub 'streaming-${Env}-AppSg'}}
+  IngestSg: {Value: !Ref IngestSg, Export: {Name: !Sub 'streaming-${Env}-IngestSg'}}
+  WorkerSg: {Value: !Ref WorkerSg, Export: {Name: !Sub 'streaming-${Env}-WorkerSg'}}
+  RdsSg: {Value: !Ref RdsSg, Export: {Name: !Sub 'streaming-${Env}-RdsSg'}}
+  RedisSg: {Value: !Ref RedisSg, Export: {Name: !Sub 'streaming-${Env}-RedisSg'}}
+  NatEnabled: {Value: !Ref EnableNat}
